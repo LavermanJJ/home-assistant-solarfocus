@@ -61,8 +61,28 @@ than a line.
 
 ### Climate
 
-The climate entity supports heating, cooling and switching the heating circuit off, and it
-sets the flow temperature (_target temperature_) as well as the state (_preset_).
+The climate entity supports running a heating circuit on its heating curve, heating or
+cooling it with a flow temperature of your own, and switching it off. It sets the flow
+temperature (_target temperature_) as well as the state (_preset_).
+
+| Mode | Who decides the flow temperature |
+|---|---|
+| _Auto_ | The eco<sup>manager-touch</sup>, from the heating curve configured on the display. The thermostat shows no target temperature. |
+| _Heat_ | Home Assistant: a fixed flow setpoint that replaces the heating curve. |
+| _Cool_ | Home Assistant: a fixed cooling flow setpoint, see [Cooling](#cooling). |
+| _Off_ | Nobody, the circuit is switched off. |
+
+> **Important**
+> _Heat_ and _Cool_ make Home Assistant the _external controller_ of the heating circuit. They
+> write a fixed flow setpoint to register 32600, and the eco<sup>manager-touch</sup> uses that
+> setpoint **instead of the heating curve** until something writes 0 again. The setpoint does
+> not time out. Setting a target temperature switches a circuit on _Auto_ to _Heat_. This applies
+> to every caller: dashboard cards, automations, scripts, and voice assistants or HomeKit
+> bridges that expose the entity.
+>
+> **Turning the entity on selects _Auto_**, so switching the circuits on for the season leaves
+> the heating curve in charge. To hand a circuit back to its heating curve, select _Auto_.
+> Changing the _preset_ only writes the operating mode (32603), whatever the mode.
 
 Section 6.2 of the Solarfocus Modbus specification requires all registers of a heating
 circuit to be written together whenever the mode changes, otherwise the controller can end
@@ -70,6 +90,7 @@ up in an undefined state. Selecting a mode therefore writes:
 
 | Mode | 32600 flow setpoint | 32602 cooling | 32603 operating mode | 32608 circuit mode |
 |---|---|---|---|---|
+| Auto | 0 (heating curve) | 0 | preset | 2 (heating + cooling) |
 | Heat | setpoint | 0 | preset | 2 (heating + cooling) |
 | Cool | setpoint | 1 | preset | 2 (heating + cooling) |
 | Off | 0 | 0 | 3 (off) | 2 (heating + cooling) |
@@ -78,9 +99,10 @@ The specification writes 0 (continuous operation) into 32603 for heating and coo
 integration keeps the preset you configured instead and only switches a circuit that is off
 back on, so a comfort, eco or auto schedule is not discarded when you switch modes.
 
-Because switching off writes a flow setpoint of 0, the integration remembers the last
-setpoint per mode and restores it when the circuit is switched on again. It survives a
-Home Assistant restart.
+Because _Auto_ and _Off_ write a flow setpoint of 0, the integration remembers the last
+setpoint of _Heat_ and of _Cool_ and restores it when you select that mode again. If no
+setpoint has been set yet, _Heat_ writes 30 °C and _Cool_ 19 °C. The remembered setpoints
+survive a Home Assistant restart.
 
 #### Cooling
 
