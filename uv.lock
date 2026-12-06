@@ -189,14 +189,14 @@ wheels = [
 
 [[package]]
 name = "aiosolarfocus"
-version = "0.3.1"
+version = "0.3.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "pymodbus" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/4b/a4/bf1212b1afc57fe9bd8939bc7ee9056fc08de8f5f721f60658947ed2ed17/aiosolarfocus-0.3.1.tar.gz", hash = "sha256:6a4a356a1b03702e5fbb37aa22f992eb85e9bb24df630e1decbfdfd1c5a4e1c4", size = 113775, upload-time = "2026-11-10T21:23:17.097Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/74/21/be8c943250b5e524dc8f15992169ca300f41269bcc9a25753c400f5c3995/aiosolarfocus-0.3.2.tar.gz", hash = "sha256:22ad663ae6b89d54959dd8031c8294eff76788cc3080ce733a89fdf7c7d8135c", size = 114066, upload-time = "2026-12-06T14:23:04.588Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/8f/c6/5ad2448129ec8192535016458c689a57906a7fbe3756b92ce0ce5007563f/aiosolarfocus-0.3.1-py3-none-any.whl", hash = "sha256:67fd4075683b46bf3106e6e193fdd71292e9c8777b5fd834dd73eb56af639b67", size = 88691, upload-time = "2026-11-10T21:23:15.898Z" },
+    { url = "https://files.pythonhosted.org/packages/10/ef/194c013314ddd26b31470f1c242ae8a5f8f86b2b66fa0abe5075b10c51cd/aiosolarfocus-0.3.2-py3-none-any.whl", hash = "sha256:f527a2d51a753179ee7e5f59428580dd887321a9529085d70f8f3ed3f9900286", size = 88810, upload-time = "2026-12-06T14:23:03.447Z" },
 ]
 
 [[package]]
@@ -2646,7 +2646,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "aiosolarfocus", specifier = "==0.3.1" },
+    { name = "aiosolarfocus", specifier = "==0.3.2" },
     { name = "homeassistant", specifier = ">=2026.9.0,<2027" },
     { name = "packaging", specifier = "~=24.0" },
     { name = "pydantic-settings", specifier = ">=2.0" },
