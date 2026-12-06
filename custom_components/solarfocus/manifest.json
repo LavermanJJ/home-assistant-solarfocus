@@ -11,6 +11,6 @@
   "issue_tracker": "https://github.com/lavermanjj/home-assistant-solarfocus/issues",
   "requirements": ["aiosolarfocus==0.3.1"],
   "ssdp": [],
-  "version": "7.0.1",
+  "version": "7.1.0",
   "zeroconf": []
 }
