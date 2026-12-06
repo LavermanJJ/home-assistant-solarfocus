@@ -218,7 +218,7 @@ The first step of the setup asks for:
 | Name | `Solarfocus` | Name of the entry, shown wherever Home Assistant lists it. It can be changed at any time and two entries may share it: nothing of the entry is identified by it. |
 | Host | `solarfocus` | Hostname or IP address of the eco<sup>manager-touch</sup>. |
 | Port | `502` | Modbus TCP port of the controller. |
-| Polling interval (s) | `10` | Seconds between two reads of the heating system. Values below 5 are rejected. |
+| Polling interval (s) | `10` | Seconds between two reads of the heating system. Values below 5 are rejected. If a read loses the connection, it is tried once more after 5 seconds before the entities go unavailable, so a network link that drops for a few seconds leaves no gap. |
 | Solarfocus System | `Heat pump vampair` | `vampair`, `Therminator II`, `EcoTop`, `Pellet Elegance` or `Octoplus`. This decides which components the second step offers and which entities exist. It can be corrected afterwards, see [Changing the Connection](#changing-the-connection). |
 | Solarfocus API Version | `23.020` | Software version of your eco<sup>manager-touch</sup>, see [Software](#software). Entities that need a newer version than the one selected are not created. |
 

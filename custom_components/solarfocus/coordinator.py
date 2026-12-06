@@ -1,5 +1,6 @@
 """Coordinator for Solarfocus integration."""
 
+import asyncio
 from collections.abc import Iterable, Mapping
 from datetime import timedelta
 import logging
@@ -10,6 +11,7 @@ from aiosolarfocus import (
     ComponentKey,
     SolarfocusClient,
     SolarfocusConnectionError,
+    UpdateResult,
 )
 
 from homeassistant.config_entries import ConfigEntry
@@ -38,6 +40,12 @@ from .const import (
 from .service_menu import DisplayedNumber
 
 _LOGGER = logging.getLogger(__name__)
+
+# How long to wait before trying a refresh again that lost the connection, in
+# seconds. A powerline adapter or a WLAN bridge drops for a few seconds at a
+# time, and the one retry is what keeps such a drop from taking every entity of
+# the entry unavailable for a whole poll interval. See `_update_with_retry`.
+RETRY_DELAY = 5.0
 
 # The entry option a component is configured under -> what the library calls
 # that component. The option keys are what an entry has stored since long
@@ -100,6 +108,9 @@ class SolarfocusDataUpdateCoordinator(DataUpdateCoordinator[None]):
         # one entity of it and multiplied by another. Not a register, so it
         # lives here, where both platforms can reach it.
         self.displayed_number = DisplayedNumber()
+        # Set once the entry is unloading, so a refresh waiting to retry does
+        # not reconnect a client the unload has just disconnected.
+        self._shutting_down = False
 
         super().__init__(
             hass,
@@ -133,11 +144,49 @@ class SolarfocusDataUpdateCoordinator(DataUpdateCoordinator[None]):
         return self.address
 
     @override
+    async def async_shutdown(self) -> None:
+        """Stop refreshing, including a retry that is waiting for its turn."""
+        self._shutting_down = True
+        await super().async_shutdown()
+
+    async def _update_with_retry(self) -> UpdateResult:
+        """Read the controller, trying once more if the connection drops.
+
+        A link that drops for a few seconds used to take every entity of the
+        entry unavailable until the next poll, a whole poll interval later,
+        which leaves gaps in the history and sets off automations watching for
+        `unavailable`. Retrying once after `RETRY_DELAY` bridges such a drop,
+        and the entities keep their state while it waits. If the retry fails
+        too, the refresh fails as it always did.
+
+        Only after a refresh that worked: when the controller is already known
+        to be gone, a retry doubles the wait on every poll and changes nothing.
+        Only for the connection: a component that refuses its range does so on
+        every poll, and is handled per component in `_async_update_data`.
+        """
+        try:
+            return await self.client.update()
+        except SolarfocusConnectionError as error:
+            if not self.last_update_success or self._shutting_down:
+                raise
+            _LOGGER.debug(
+                "Lost the connection to %s (%s), trying again in %s seconds",
+                self._address,
+                error,
+                RETRY_DELAY,
+            )
+
+        await asyncio.sleep(RETRY_DELAY)
+        if self._shutting_down:
+            raise SolarfocusConnectionError("the entry is unloading")
+        return await self.client.update()
+
+    @override
     async def _async_update_data(self) -> None:
         """Update data via library."""
 
         try:
-            result = await self.client.update()
+            result = await self._update_with_retry()
         except SolarfocusConnectionError as error:
             # The one failure that says nothing about any component: there is
             # no socket, so no component was asked anything. Whatever was

@@ -9,6 +9,7 @@ the components whose registers were in that read.
 
 from datetime import timedelta
 import logging
+from unittest.mock import AsyncMock, patch
 
 from aiosolarfocus import ApiVersion, ComponentId, SolarfocusConnectionError, Systems
 import pytest
@@ -32,7 +33,14 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.update_coordinator import UpdateFailed
 
-from .conftest import build_client, build_config_entry, controller_of, revive, silence
+from .conftest import (
+    build_client,
+    build_config_entry,
+    controller_of,
+    revive,
+    silence,
+    stays_down,
+)
 
 # The api version that has every component of the table below - the circulation
 # and the differential module arrived in it, and the entries the tests build
@@ -169,9 +177,8 @@ async def test_constructing_the_coordinator_does_not_talk_to_the_device(
 async def test_unreachable_device_fails_the_update(hass: HomeAssistant) -> None:
     """A refresh that cannot connect must not look like a successful one."""
     coordinator = _coordinator(hass, heating_circuit=1)
-    controller_of(coordinator.client).fail_with = SolarfocusConnectionError("gone")
 
-    with pytest.raises(UpdateFailed) as failure:
+    with stays_down(coordinator.client), pytest.raises(UpdateFailed) as failure:
         await coordinator._async_update_data()
 
     assert failure.value.translation_key == "cannot_connect"
@@ -287,9 +294,8 @@ async def test_a_connection_dropping_mid_poll_is_an_outage(
     connection that is re-established on the next refresh.
     """
     coordinator = _coordinator(hass, heating_circuit=1, boiler=1, heatpump=True)
-    controller_of(coordinator.client).fail_with = SolarfocusConnectionError("dropped")
 
-    with pytest.raises(UpdateFailed) as failure:
+    with stays_down(coordinator.client), pytest.raises(UpdateFailed) as failure:
         await coordinator._async_update_data()
 
     assert failure.value.translation_key == "cannot_connect"
@@ -306,8 +312,8 @@ async def test_a_connection_dropping_mid_poll_raises_no_component_issue(
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
 
-    mock_client.controller.fail_with = SolarfocusConnectionError("dropped")
-    await entry.runtime_data.async_refresh()
+    with stays_down(mock_client.instance):
+        await entry.runtime_data.async_refresh()
 
     assert not entry.runtime_data.last_update_success
     assert not ir.async_get(hass).issues
@@ -452,3 +458,72 @@ async def test_successful_update_is_logged(
         await coordinator._async_update_data()
 
     assert "Data updated successfully" in caplog.text
+
+
+async def test_a_short_dropout_is_bridged_by_one_retry(hass: HomeAssistant) -> None:
+    """A link that drops for a few seconds does not take the entry down (#256).
+
+    One failed read used to fail the whole refresh, and every entity went
+    unavailable until the next poll.
+    """
+    coordinator = _coordinator(hass, heating_circuit=1, boiler=1)
+    controller_of(coordinator.client).fail_with = SolarfocusConnectionError("dropped")
+
+    with patch(
+        "custom_components.solarfocus.coordinator.asyncio.sleep", new=AsyncMock()
+    ) as sleep:
+        await coordinator.async_refresh()
+
+    assert coordinator.last_update_success
+    assert coordinator.failed_components == frozenset()
+    sleep.assert_awaited_once_with(0)
+
+
+async def test_a_dropout_that_outlasts_the_retry_fails_the_refresh(
+    hass: HomeAssistant,
+) -> None:
+    """The retry bridges a drop, it does not hide an outage."""
+    coordinator = _coordinator(hass, heating_circuit=1)
+
+    with stays_down(coordinator.client) as read:
+        await coordinator.async_refresh()
+
+    assert not coordinator.last_update_success
+    assert read.await_count == 2
+
+
+async def test_an_outage_already_known_is_not_retried(hass: HomeAssistant) -> None:
+    """Once the controller is gone, a retry would only double every poll."""
+    coordinator = _coordinator(hass, heating_circuit=1)
+
+    with stays_down(coordinator.client) as read:
+        await coordinator.async_refresh()
+        read.reset_mock()
+        await coordinator.async_refresh()
+
+    assert not coordinator.last_update_success
+    assert read.await_count == 1
+
+
+async def test_a_retry_does_not_outlive_the_entry(hass: HomeAssistant) -> None:
+    """An entry unloading while a refresh waits to retry is not reconnected.
+
+    The unload disconnects the client; a retry after that would open a socket
+    nothing is left to close.
+    """
+    coordinator = _coordinator(hass, heating_circuit=1)
+
+    async def unload_meanwhile(_delay: float) -> None:
+        await coordinator.async_shutdown()
+
+    with (
+        stays_down(coordinator.client) as read,
+        patch(
+            "custom_components.solarfocus.coordinator.asyncio.sleep",
+            new=unload_meanwhile,
+        ),
+        pytest.raises(UpdateFailed),
+    ):
+        await coordinator._async_update_data()
+
+    assert read.await_count == 1

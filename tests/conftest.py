@@ -154,6 +154,28 @@ class OfflineController(FakeController):
         raise SolarfocusConnectionError("no route to host", context="connecting")
 
 
+def stays_down(client: SolarfocusClient) -> Any:
+    """Have every read of a client fail as a dropped connection, until undone.
+
+    `FakeController.fail_with` drops one request and the next one works, which
+    the coordinator now bridges by retrying. This is a link that stays down
+    through the retry too. Use it as a context manager; the mock it yields
+    counts the reads that were attempted.
+    """
+    return patch.object(
+        controller_of(client),
+        "read",
+        side_effect=SolarfocusConnectionError("dropped"),
+    )
+
+
+@pytest.fixture(autouse=True)
+def no_retry_delay() -> Iterator[None]:
+    """Retry a dropped refresh straight away rather than after five seconds."""
+    with patch("custom_components.solarfocus.coordinator.RETRY_DELAY", 0):
+        yield
+
+
 def build_config(entry: MockConfigEntry) -> SolarfocusConfig:
     """Return the library configuration this entry describes.
 
