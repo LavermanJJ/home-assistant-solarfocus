@@ -1,11 +1,15 @@
 """Test the Solarfocus number entities."""
 
+from unittest.mock import MagicMock
+
 from aiosolarfocus import ApiVersion, ComponentId, Systems
 import pytest
 
 from custom_components.solarfocus.const import (
     BIOMASS_BOILER_COMPONENT,
     BIOMASS_BOILER_COMPONENT_PREFIX,
+    HEATING_CIRCUIT_COMPONENT,
+    HEATING_CIRCUIT_COMPONENT_PREFIX,
     HEAT_PUMP_COMPONENT,
     HEAT_PUMP_COMPONENT_PREFIX,
     PHOTOVOLTAIC_COMPONENT,
@@ -14,12 +18,18 @@ from custom_components.solarfocus.const import (
 from custom_components.solarfocus.entity import create_description, supported_entities
 from custom_components.solarfocus.number import (
     BIOMASS_BOILER_NUMBER_TYPES,
+    HEATING_CIRCUIT_NUMBER_TYPES,
     HEATPUMP_NUMBER_TYPES,
     PHOTOVOLTAIC_NUMBER_TYPES,
     SolarfocusNumberEntity,
 )
 
-from .conftest import build_client, build_config_entry, build_coordinator
+from .conftest import (
+    build_client,
+    build_config_entry,
+    build_coordinator,
+    written_by_name,
+)
 
 
 def _entities(api_version: str) -> list[str]:
@@ -237,3 +247,30 @@ def test_outdoor_temperature_external_requires_23_010_on_biomass():
     assert "outdoor_temperature_external" not in _biomass_boiler_entities(
         "22.090", Systems.PELLETELEGANCE
     )
+
+
+async def test_external_humidity_can_be_reset_to_zero():
+    """Writing 0 to 32607 hands the humidity back to the controller (#257).
+
+    The register document gives it a range of 1 to 100 and, in the same row,
+    says a 0 makes the controller ignore the value. The library refused that 0,
+    so a humidity written once by mistake could not be taken back.
+    """
+    entry = build_config_entry(heating_circuit=1)
+    client = build_client(entry)
+    description = next(
+        d for d in HEATING_CIRCUIT_NUMBER_TYPES if d.key == "indoor_humidity_external"
+    )
+    entity = SolarfocusNumberEntity(
+        build_coordinator(entry, client),
+        create_description(
+            HEATING_CIRCUIT_COMPONENT, HEATING_CIRCUIT_COMPONENT_PREFIX, "1", description
+        ),
+    )
+    entity.async_write_ha_state = MagicMock()
+
+    await entity.async_set_native_value(0)
+
+    assert written_by_name(client, ComponentId.HEATING_CIRCUITS) == {
+        "indoor_humidity_external": 0
+    }
