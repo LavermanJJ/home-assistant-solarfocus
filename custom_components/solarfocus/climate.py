@@ -62,6 +62,7 @@ PRESET_TO_SOLARFOCUS_MODE = {
 #            32600 target_supply_temperature   32602 cooling
 #            32603 mode                        32608 heating_mode
 #
+# auto       0         0  <preset>  2
 # heating    setpoint  0  <preset>  2
 # cooling    setpoint  1  <preset>  2
 # off        0         0  3         2
@@ -70,6 +71,12 @@ PRESET_TO_SOLARFOCUS_MODE = {
 # cooling. We keep the preset the user has configured instead and only switch the
 # circuit back on when it is off, so that a comfort, eco or auto schedule is not
 # silently discarded.
+#
+# `auto` is not one of the states of section 6.2: it is the circuit running on
+# the heating curve configured on the controller. The description of 32600 says
+# "Vorlaufsoll = 0 -> Wert wird ignoriert -> Regelung nach eingestellter
+# Heizkurve am Regler", and the setpoint has no timeout, so whatever Home
+# Assistant wrote last stays in charge until something writes 0 (#248).
 
 # Register 32602 "Kühlen"
 COOLING_OFF = 0
@@ -87,6 +94,10 @@ COOLING_STATES = [23, 24]
 
 # Used until the user has set a flow temperature for the mode themselves.
 DEFAULT_TARGET_TEMPERATURE = {HVACMode.HEAT: 30.0, HVACMode.COOL: 19.0}
+
+# The modes a circuit can be switched on into. `auto` leaves the flow
+# temperature to the heating curve, the other two write a fixed setpoint.
+RUNNING_MODES = (HVACMode.AUTO, HVACMode.HEAT, HVACMode.COOL)
 
 
 async def async_setup_entry(
@@ -163,7 +174,9 @@ class SolarfocusClimateEntity(SolarfocusEntity, RestoreEntity, ClimateEntity):
         # Switching the circuit off writes register 32600 to 0, so the setpoint
         # has to be remembered to be able to switch the circuit back on.
         self._target_temperatures: dict[HVACMode, float] = {}
-        self._active_mode = HVACMode.HEAT
+        # The mode the circuit ran in before it was switched off. The heating
+        # curve until the user picks a fixed setpoint.
+        self._active_mode = HVACMode.AUTO
         self._dew_point_warning_logged = False
 
     @property
@@ -194,10 +207,7 @@ class SolarfocusClimateEntity(SolarfocusEntity, RestoreEntity, ClimateEntity):
             if mode in (HVACMode.HEAT, HVACMode.COOL)
         }
 
-        if (active_mode := restored.get("active_mode")) in (
-            HVACMode.HEAT,
-            HVACMode.COOL,
-        ):
+        if (active_mode := restored.get("active_mode")) in RUNNING_MODES:
             self._active_mode = HVACMode(active_mode)
 
     @property
@@ -237,10 +247,10 @@ class SolarfocusClimateEntity(SolarfocusEntity, RestoreEntity, ClimateEntity):
 
         # Register 32600 reads 0. A circuit that is switched off shows the
         # setpoint it will get when it is switched on from here again.
-        if self.hvac_mode == HVACMode.OFF:
+        if self.hvac_mode == HVACMode.OFF and self._active_mode != HVACMode.AUTO:
             return self._remembered_target_temperature(self._active_mode)
 
-        # A running circuit without a setpoint follows the heating curve of the
+        # A circuit without a setpoint follows the heating curve of the
         # eco manager-touch; showing the default would suggest an override.
         return None
 
@@ -275,6 +285,10 @@ class SolarfocusClimateEntity(SolarfocusEntity, RestoreEntity, ClimateEntity):
 
         if self.cooling_supported and self._get_native_value("cooling"):
             return HVACMode.COOL
+
+        # No setpoint: the controller runs the circuit on its heating curve.
+        if not self._get_native_value("target_supply_temperature"):
+            return HVACMode.AUTO
 
         return HVACMode.HEAT
 
@@ -314,7 +328,7 @@ class SolarfocusClimateEntity(SolarfocusEntity, RestoreEntity, ClimateEntity):
     @override
     def hvac_modes(self) -> list[HVACMode]:
         """Return the list of available operation modes."""
-        modes = [HVACMode.OFF, HVACMode.HEAT]
+        modes = [HVACMode.OFF, HVACMode.AUTO, HVACMode.HEAT]
         if self.cooling_supported:
             modes.append(HVACMode.COOL)
         return modes
@@ -352,6 +366,8 @@ class SolarfocusClimateEntity(SolarfocusEntity, RestoreEntity, ClimateEntity):
         """Set new target hvac mode."""
         _LOGGER.info("Set HVAC Mode: %s", hvac_mode)
 
+        self._remember_running_setpoint()
+
         if hvac_mode == HVACMode.OFF:
             await self._write_heating_circuit(
                 target_supply_temperature=0,
@@ -360,15 +376,39 @@ class SolarfocusClimateEntity(SolarfocusEntity, RestoreEntity, ClimateEntity):
             )
             return
 
+        self._active_mode = hvac_mode
+
+        if hvac_mode == HVACMode.AUTO:
+            # A setpoint of 0 hands the flow temperature back to the heating
+            # curve. Nothing is forgotten: selecting heat again restores the
+            # setpoint the user had.
+            await self._write_heating_circuit(
+                target_supply_temperature=0,
+                cooling=COOLING_OFF,
+                operating_mode=self._operating_mode(),
+            )
+            return
+
         if hvac_mode == HVACMode.COOL:
             self._log_dew_point_warning()
 
-        self._active_mode = hvac_mode
         await self._write_heating_circuit(
             target_supply_temperature=self._remembered_target_temperature(hvac_mode),
             cooling=COOLING_ON if hvac_mode == HVACMode.COOL else COOLING_OFF,
             operating_mode=self._operating_mode(),
         )
+
+    def _remember_running_setpoint(self) -> None:
+        """Keep the fixed setpoint the circuit runs on before it is written away.
+
+        Off and auto both write 32600 to 0. Whatever setpoint the circuit had,
+        set here or on the number entity of the register, is what switching it
+        back to that mode should restore.
+        """
+        mode = self.hvac_mode
+        value = self._get_native_value("target_supply_temperature")
+        if mode in (HVACMode.HEAT, HVACMode.COOL) and value:
+            self._target_temperatures[mode] = round(float(value), 2)
 
     def _operating_mode(self) -> int:
         """Return the value for register 32603 "Heizkreisbetriebsart".
@@ -451,10 +491,18 @@ class SolarfocusClimateEntity(SolarfocusEntity, RestoreEntity, ClimateEntity):
 
         if hvac_mode == HVACMode.OFF:
             # Register 32600 has to stay 0 while the circuit is switched off, so
-            # the setpoint is only remembered for the next time it is switched on.
+            # the setpoint is only remembered for the next time it is switched
+            # on. A setpoint is a request for one, so a circuit that was on its
+            # heating curve gets it when it is switched to heat.
+            if self._active_mode == HVACMode.AUTO:
+                self._active_mode = HVACMode.HEAT
             self._target_temperatures[self._active_mode] = float(temperature)
             self.async_write_ha_state()
             return
+
+        # On the heating curve, setting a temperature is what overrides it.
+        if hvac_mode == HVACMode.AUTO:
+            hvac_mode = HVACMode.HEAT
 
         self._active_mode = hvac_mode
         self._target_temperatures[hvac_mode] = float(temperature)
@@ -462,12 +510,18 @@ class SolarfocusClimateEntity(SolarfocusEntity, RestoreEntity, ClimateEntity):
 
     @override
     async def async_turn_on(self) -> None:
-        """Turn on - by setting HVAC mode to HEAT."""
-        await self.async_set_hvac_mode(HVACMode.HEAT)
+        """Turn on, on the heating curve of the controller.
+
+        Not into heat, which writes a fixed flow setpoint that replaces the
+        curve until something writes 0 again. Turning a circuit on for the
+        season, from a card, a scene or a voice assistant, is not a request to
+        override how the controller heats (#248).
+        """
+        await self.async_set_hvac_mode(HVACMode.AUTO)
 
     @override
     async def async_turn_off(self) -> None:
-        """Turn on - by setting HVAC mode to OFF."""
+        """Turn off - by setting HVAC mode to OFF."""
         await self.async_set_hvac_mode(HVACMode.OFF)
 
 

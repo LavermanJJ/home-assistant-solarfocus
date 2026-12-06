@@ -158,7 +158,9 @@ async def test_off_writes_every_register(climate) -> None:
 
 
 @pytest.mark.parametrize(
-    "hvac_mode", [HVACMode.HEAT, HVACMode.COOL, HVACMode.OFF], ids=str
+    "hvac_mode",
+    [HVACMode.AUTO, HVACMode.HEAT, HVACMode.COOL, HVACMode.OFF],
+    ids=str,
 )
 async def test_no_register_is_left_out(climate, hvac_mode: HVACMode) -> None:
     """The specification requires all four registers on every transition."""
@@ -196,8 +198,13 @@ async def test_cooling_needs_api_version_22_090() -> None:
     old = build_climate(api_version=ApiVersion.V_21_140)
     new = build_climate(api_version=ApiVersion.V_22_090)
 
-    assert old.hvac_modes == [HVACMode.OFF, HVACMode.HEAT]
-    assert new.hvac_modes == [HVACMode.OFF, HVACMode.HEAT, HVACMode.COOL]
+    assert old.hvac_modes == [HVACMode.OFF, HVACMode.AUTO, HVACMode.HEAT]
+    assert new.hvac_modes == [
+        HVACMode.OFF,
+        HVACMode.AUTO,
+        HVACMode.HEAT,
+        HVACMode.COOL,
+    ]
 
 
 async def test_heating_mode_is_not_written_below_22_090() -> None:
@@ -282,16 +289,75 @@ async def test_a_call_without_a_temperature_writes_nothing(climate) -> None:
 async def test_the_setpoint_of_a_switched_off_circuit_is_the_remembered_one() -> None:
     """Register 32600 reads 0 while off, which is not a usable setpoint."""
     climate = build_climate(state=STATE_OFF, target_supply_temperature=0)
+    climate._active_mode = HVACMode.HEAT
 
     assert climate.target_temperature == DEFAULT_TARGET_TEMPERATURE[HVACMode.HEAT]
 
 
-async def test_a_running_circuit_without_a_setpoint_shows_none() -> None:
+async def test_a_switched_off_circuit_that_was_on_its_curve_shows_none() -> None:
+    """Off after auto comes back on the heating curve, which has no setpoint."""
+    climate = build_climate(state=STATE_OFF, target_supply_temperature=0)
+
+    assert climate.target_temperature is None
+
+
+async def test_a_running_circuit_without_a_setpoint_is_on_its_curve() -> None:
     """Register 32600 at 0 means the heating curve decides, not a default (#248)."""
     climate = build_climate(target_supply_temperature=0)
 
-    assert climate.hvac_mode == HVACMode.HEAT
+    assert climate.hvac_mode == HVACMode.AUTO
     assert climate.target_temperature is None
+
+
+async def test_a_running_circuit_with_a_setpoint_heats() -> None:
+    """A setpoint in 32600 is an override of the curve, which is heat."""
+    assert build_climate(target_supply_temperature=38.0).hvac_mode == HVACMode.HEAT
+
+
+async def test_auto_hands_the_circuit_back_to_its_curve(climate) -> None:
+    """A setpoint of 0 is the controller's heating curve again."""
+    await climate.async_set_hvac_mode(HVACMode.AUTO)
+
+    assert written(climate) == {
+        "target_supply_temperature": 0,
+        "cooling": 0,
+        "mode": MODE_CONTINUOUS,
+        "heating_mode": 2,
+    }
+
+
+async def test_auto_keeps_the_configured_preset() -> None:
+    """Back on the curve, an auto schedule stays an auto schedule."""
+    climate = build_climate(mode=MODE_AUTO)
+
+    await climate.async_set_hvac_mode(HVACMode.AUTO)
+
+    assert written(climate)["mode"] == MODE_AUTO
+
+
+async def test_heat_after_auto_restores_the_setpoint_it_had(climate) -> None:
+    """Handing back to the curve does not lose the override that was there."""
+    await climate.async_set_hvac_mode(HVACMode.AUTO)
+    set_reading(
+        climate.coordinator.client,
+        ComponentId.HEATING_CIRCUITS,
+        "target_supply_temperature",
+        0,
+    )
+
+    await climate.async_set_hvac_mode(HVACMode.HEAT)
+
+    assert written(climate)["target_supply_temperature"] == 38.0
+
+
+async def test_setting_a_temperature_on_the_curve_overrides_it() -> None:
+    """The temperature control of a card is how the override is chosen."""
+    climate = build_climate(target_supply_temperature=0)
+
+    await climate.async_set_temperature(**{ATTR_TEMPERATURE: 35.0})
+
+    assert written(climate) == {"target_supply_temperature": 35.0}
+    assert climate._active_mode == HVACMode.HEAT
 
 
 # --- condensation ------------------------------------------------------------
@@ -444,7 +510,7 @@ async def test_a_first_start_has_nothing_to_restore(climate) -> None:
         await climate.async_added_to_hass()
 
     assert climate._target_temperatures == {}
-    assert climate._active_mode == HVACMode.HEAT
+    assert climate._active_mode == HVACMode.AUTO
 
 
 # --- turn on and off ---------------------------------------------------------
@@ -463,6 +529,35 @@ async def test_turn_on_heats(climate) -> None:
     await climate.async_turn_on()
 
     assert written(climate)["cooling"] == 0
+
+
+async def test_turn_on_leaves_the_flow_temperature_to_the_curve() -> None:
+    """Switching circuits on for the season must not override the curve (#248).
+
+    It used to select heat, which wrote 30 degC to 32600 and kept the
+    controller there whatever the outdoor temperature.
+    """
+    climate = build_climate(state=STATE_OFF, mode=MODE_OFF, target_supply_temperature=0)
+
+    await climate.async_turn_on()
+
+    assert written(climate)["target_supply_temperature"] == 0
+    assert written(climate)["mode"] == MODE_CONTINUOUS
+
+
+async def test_a_restart_on_the_curve_stays_on_it(climate) -> None:
+    """Auto is a mode the restore state keeps like the other two."""
+    restored = MagicMock()
+    restored.as_dict.return_value = {"target_temperatures": {}, "active_mode": "auto"}
+    climate._active_mode = HVACMode.HEAT
+
+    with (
+        patch.object(SolarfocusEntity, "async_added_to_hass"),
+        patch.object(climate, "async_get_last_extra_data", return_value=restored),
+    ):
+        await climate.async_added_to_hass()
+
+    assert climate._active_mode == HVACMode.AUTO
 
 
 # --- wiring ------------------------------------------------------------------
